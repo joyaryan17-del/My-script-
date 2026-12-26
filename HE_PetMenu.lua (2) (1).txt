@@ -1,0 +1,1505 @@
+--[[
+	Hacking Everything - Defend & Steal Pets
+	Executor script (Luau), touch + mouse. Public Roblox APIs only, no game offsets.
+
+	Features
+	1.  Draggable GUI (title bar drag, minimize button, RightShift hides it on PC)
+	2.  Speed lock: WalkSpeed forced to the value in the box (default 30)
+	2b. Noclip: character parts stop colliding (also with the floor below)
+	3.  Floor: collidable platform that follows you at a fixed height, so you can
+	    walk on the river. Height is detected from water, or set by hand.
+	4.  Up / Down: hover in place, hold Up/Down buttons (or E / Q on PC) to move vertically
+	5.  God mode: local health lock + optional remote blocker for server-side damage
+	6.  Player ESP: highlight + name / distance / health
+	7.  Steal: target picker, teleport to target, remote logger with replay
+	8.  Defend: home point, proximity alert (plus God mode and Block remote)
+
+	Re-executing the script unloads the previous copy first.
+]]
+
+local env = (getgenv and getgenv()) or _G
+
+if type(env.__HE_MENU) == "table" and type(env.__HE_MENU.Unload) == "function" then
+	pcall(env.__HE_MENU.Unload)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	warn("[HE] LocalPlayer is nil, run this after the game has loaded")
+	return
+end
+
+--------------------------------------------------------------------------------
+-- State
+--------------------------------------------------------------------------------
+local Config = {
+	SpeedEnabled = false,
+	Speed = 30,
+
+	NoclipEnabled = false,
+
+	FloorEnabled = false,
+	FloorY = nil, -- top surface of the floor in world studs; nil = not set yet
+	FloorSize = 512,
+	FloorThickness = 4,
+	FloorSnap = 32,
+	FloorStep = 0.5,
+
+	GodEnabled = false,
+
+	VerticalEnabled = false,
+	VerticalSpeed = 40,
+	KeyUp = Enum.KeyCode.E,
+	KeyDown = Enum.KeyCode.Q,
+
+	HomePos = nil, -- CFrame, set with the Set home button
+	AlertEnabled = false,
+	AlertRadius = 60,
+	StealTargetSwap = true,
+
+	ESPEnabled = false,
+	ShowName = true,
+	ShowDistance = true,
+	ShowHealth = true,
+	ShowFill = true,
+}
+
+local connections = {}
+local function track(conn)
+	connections[#connections + 1] = conn
+	return conn
+end
+
+local unloaded = false
+
+--------------------------------------------------------------------------------
+-- Helpers
+--------------------------------------------------------------------------------
+local function getHumanoid()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getGuiParent()
+	if gethui then
+		local ok, holder = pcall(gethui)
+		if ok and typeof(holder) == "Instance" then
+			return holder
+		end
+	end
+	local okCore, coreGui = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if okCore and coreGui then
+		local probe = Instance.new("Folder")
+		local okParent = pcall(function()
+			probe.Parent = coreGui
+		end)
+		probe:Destroy()
+		if okParent then
+			return coreGui
+		end
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local guiParent = getGuiParent()
+
+local statusLabel -- assigned when the GUI is built
+local function setStatus(text)
+	if statusLabel then
+		statusLabel.Text = text
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Speed
+--------------------------------------------------------------------------------
+local originalSpeed = setmetatable({}, { __mode = "k" })
+
+local function applySpeed()
+	if not Config.SpeedEnabled then return end
+	local hum = getHumanoid()
+	if not hum then return end
+	if originalSpeed[hum] == nil then
+		originalSpeed[hum] = hum.WalkSpeed
+	end
+	if hum.WalkSpeed ~= Config.Speed then
+		hum.WalkSpeed = Config.Speed
+	end
+end
+
+local function restoreSpeed()
+	local hum = getHumanoid()
+	if hum and originalSpeed[hum] ~= nil then
+		hum.WalkSpeed = originalSpeed[hum]
+		originalSpeed[hum] = nil
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Noclip
+--------------------------------------------------------------------------------
+-- Remembers each part's original CanCollide so turning noclip off restores it
+-- instead of forcing everything to true.
+local originalCollide = setmetatable({}, { __mode = "k" })
+
+local function applyNoclip()
+	if not Config.NoclipEnabled then return end
+	local char = LocalPlayer.Character
+	if not char then return end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			if originalCollide[part] == nil then
+				originalCollide[part] = true
+			end
+			part.CanCollide = false
+		end
+	end
+end
+
+local function restoreNoclip()
+	for part, wasCollidable in pairs(originalCollide) do
+		if part.Parent and wasCollidable then
+			part.CanCollide = true
+		end
+		originalCollide[part] = nil
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Floor
+--------------------------------------------------------------------------------
+local floorPart
+local floorYBox -- TextBox, assigned when the GUI is built
+
+local function setFloorY(y)
+	Config.FloorY = y
+	if floorYBox then
+		floorYBox.Text = y and string.format("%.2f", y) or ""
+	end
+end
+
+local function destroyFloor()
+	if floorPart then
+		floorPart:Destroy()
+		floorPart = nil
+	end
+end
+
+local function ensureFloor()
+	if floorPart and floorPart.Parent then
+		return floorPart
+	end
+	local p = Instance.new("Part")
+	p.Name = "HE_Floor"
+	p.Anchored = true
+	p.CanCollide = true
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Material = Enum.Material.SmoothPlastic
+	p.Color = Color3.fromRGB(120, 200, 255)
+	p.Transparency = 0.55
+	p.Size = Vector3.new(Config.FloorSize, Config.FloorThickness, Config.FloorSize)
+	p.Parent = Workspace
+	floorPart = p
+	return p
+end
+
+local function updateFloor()
+	if not (Config.FloorEnabled and Config.FloorY) then return end
+	local root = getRoot()
+	if not root then return end
+	local p = ensureFloor()
+	local snap = Config.FloorSnap
+	local pos = root.Position
+	local target = Vector3.new(
+		math.floor(pos.X / snap + 0.5) * snap,
+		Config.FloorY - Config.FloorThickness / 2,
+		math.floor(pos.Z / snap + 0.5) * snap
+	)
+	if p.Position ~= target then
+		p.Position = target
+	end
+end
+
+local function makeRayParams()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = {}
+	if LocalPlayer.Character then
+		ignore[#ignore + 1] = LocalPlayer.Character
+	end
+	if floorPart then
+		ignore[#ignore + 1] = floorPart
+	end
+	params.FilterDescendantsInstances = ignore
+	params.IgnoreWater = false -- terrain water is only hit when this is false
+	return params
+end
+
+local WATER_WORDS = { "water", "river", "lake", "ocean" }
+
+local function looksLikeWater(result)
+	if result.Material == Enum.Material.Water then
+		return true, "terrain water"
+	end
+	local inst = result.Instance
+	for _ = 1, 4 do
+		if not inst or inst == Workspace then break end
+		local lowered = string.lower(inst.Name)
+		for _, word in ipairs(WATER_WORDS) do
+			if string.find(lowered, word, 1, true) then
+				return true, "part '" .. inst:GetFullName() .. "'"
+			end
+		end
+		inst = inst.Parent
+	end
+	return false
+end
+
+-- Heuristic: cast rays straight down in rings around the player and take the
+-- closest hit that is terrain water or a part whose name (or a parent's) says water.
+local function detectWaterY()
+	local root = getRoot()
+	if not root then return nil, "no character" end
+	local params = makeRayParams()
+	local origin = root.Position
+	for _, radius in ipairs({ 0, 6, 12, 20, 30, 45, 70 }) do
+		local steps = radius == 0 and 1 or 16
+		local bestY, bestHow
+		for i = 1, steps do
+			local a = (i / steps) * math.pi * 2
+			local from = origin + Vector3.new(math.cos(a) * radius, 6, math.sin(a) * radius)
+			local result = Workspace:Raycast(from, Vector3.new(0, -80, 0), params)
+			if result then
+				local isWater, how = looksLikeWater(result)
+				if isWater then
+					bestY, bestHow = result.Position.Y, how
+					break
+				end
+			end
+		end
+		if bestY then
+			return bestY, bestHow
+		end
+	end
+	return nil, "nothing that looks like water"
+end
+
+local function getFeetY()
+	local root = getRoot()
+	local hum = getHumanoid()
+	if not (root and hum) then return nil end
+	local result = Workspace:Raycast(root.Position, Vector3.new(0, -12, 0), makeRayParams())
+	if result then
+		return result.Position.Y
+	end
+	local offset = root.Size.Y / 2 + hum.HipHeight
+	if hum.RigType == Enum.HumanoidRigType.R6 then
+		offset += 2
+	end
+	return root.Position.Y - offset
+end
+
+local function setFloorEnabled(on)
+	Config.FloorEnabled = on
+	if not on then
+		destroyFloor()
+		return
+	end
+	if Config.FloorY then return end
+
+	local y, how = detectWaterY()
+	if y then
+		setFloorY(y)
+		setStatus(string.format("Floor on. Water found (%s) at Y=%.2f", how, y))
+		return
+	end
+	local feet = getFeetY()
+	if feet then
+		setFloorY(feet)
+		setStatus("Floor on. No water detected, using your feet height. Adjust Y if you sink or float.")
+	else
+		Config.FloorEnabled = false
+		setStatus("No character yet.")
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Up / Down
+--------------------------------------------------------------------------------
+local vert = { touchUp = false, touchDown = false, keyUp = false, keyDown = false }
+
+local function climbInput()
+	local up = vert.touchUp or vert.keyUp
+	local down = vert.touchDown or vert.keyDown
+	return (up and 1 or 0) - (down and 1 or 0)
+end
+
+-- Runs in Stepped: Y velocity is forced every frame, so with no input you hover.
+local function applyVertical()
+	if not Config.VerticalEnabled then return end
+	local root = getRoot()
+	if not root then return end
+	local v = root.AssemblyLinearVelocity
+	root.AssemblyLinearVelocity = Vector3.new(v.X, climbInput() * Config.VerticalSpeed, v.Z)
+end
+
+track(UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Config.KeyUp then
+		vert.keyUp = true
+	elseif input.KeyCode == Config.KeyDown then
+		vert.keyDown = true
+	end
+end))
+
+track(UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == Config.KeyUp then
+		vert.keyUp = false
+	elseif input.KeyCode == Config.KeyDown then
+		vert.keyDown = false
+	end
+end))
+
+local function clearVert()
+	vert.touchUp, vert.touchDown, vert.keyUp, vert.keyDown = false, false, false, false
+end
+
+--------------------------------------------------------------------------------
+-- God mode
+--------------------------------------------------------------------------------
+local godHum, godConn
+local originalDeadEnabled = setmetatable({}, { __mode = "k" })
+
+local function applyGod()
+	if not Config.GodEnabled then return end
+	local hum = getHumanoid()
+	if not hum then return end
+	if hum ~= godHum then
+		if godConn then godConn:Disconnect() end
+		godHum = hum
+		godConn = hum.HealthChanged:Connect(function(h)
+			if Config.GodEnabled and h > 0 and h < hum.MaxHealth then
+				hum.Health = hum.MaxHealth
+			end
+		end)
+	end
+	if originalDeadEnabled[hum] == nil then
+		originalDeadEnabled[hum] = hum:GetStateEnabled(Enum.HumanoidStateType.Dead)
+	end
+	if hum:GetStateEnabled(Enum.HumanoidStateType.Dead) then
+		hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+	end
+	if hum.Health > 0 and hum.Health < hum.MaxHealth then
+		hum.Health = hum.MaxHealth
+	end
+end
+
+local function restoreGod()
+	if godConn then godConn:Disconnect() end
+	godConn, godHum = nil, nil
+	local hum = getHumanoid()
+	if hum and originalDeadEnabled[hum] ~= nil then
+		hum:SetStateEnabled(Enum.HumanoidStateType.Dead, originalDeadEnabled[hum])
+		originalDeadEnabled[hum] = nil
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Remote blocker (drops FireServer/InvokeServer for remotes whose name contains a word)
+--------------------------------------------------------------------------------
+-- The state table lives in env so a re-executed copy reuses the one installed hook
+-- instead of stacking a second one. The hook cannot be removed; Unload only disables it.
+local blockState = env.__HE_NET
+if type(blockState) ~= "table" then
+	blockState = { enabled = false, pattern = "", dropped = 0, logging = false, log = {}, logMax = 40 }
+	env.__HE_NET = blockState
+end
+blockState.enabled = false
+blockState.logging = false
+
+local blockSupported = type(hookmetamethod) == "function"
+	and type(getnamecallmethod) == "function"
+	and type(checkcaller) == "function"
+
+-- No method calls on instances inside the hook (only property reads), so the
+-- namecall method of the intercepted call stays intact for the original function.
+local function describeArg(v)
+	local t = typeof(v)
+	if t == "string" then
+		return string.format("%q", string.sub(v, 1, 60))
+	elseif t == "Instance" then
+		return v.ClassName .. ":" .. v.Name
+	elseif t == "table" then
+		return "table"
+	end
+	return tostring(v)
+end
+
+local function recordCall(remote, name, ...)
+	local n = select("#", ...)
+	local parts = {}
+	for i = 1, math.min(n, 8) do
+		parts[i] = describeArg((select(i, ...)))
+	end
+	if n > 8 then
+		parts[#parts + 1] = "..."
+	end
+	local text = name .. "(" .. table.concat(parts, ", ") .. ")"
+	local log = blockState.log
+	local last = log[#log]
+	if last and last.remote == remote and last.text == text then
+		last.count += 1
+		return
+	end
+	log[#log + 1] = { remote = remote, name = name, text = text, n = n, args = { ... }, count = 1 }
+	if #log > blockState.logMax then
+		table.remove(log, 1)
+	end
+end
+
+local function installBlockHook()
+	if env.__HE_NET_HOOKED then return true end
+	if not blockSupported then return false end
+	local ok = pcall(function()
+		local old
+		local function hook(self, ...)
+			local method = getnamecallmethod() -- must stay the first call
+			if (method == "FireServer" or method == "InvokeServer")
+				and (blockState.enabled or blockState.logging)
+				and not checkcaller() then
+				local okInfo, isRemote, name = pcall(function()
+					local cls = self.ClassName
+					return cls == "RemoteEvent" or cls == "RemoteFunction", self.Name
+				end)
+				if okInfo and isRemote then
+					if blockState.logging then
+						pcall(recordCall, self, name, ...)
+					end
+					if blockState.enabled and blockState.pattern ~= ""
+						and string.find(string.lower(name), blockState.pattern, 1, true) then
+						blockState.dropped += 1
+						return nil
+					end
+					if setnamecallmethod then
+						setnamecallmethod(method)
+					end
+				end
+			end
+			return old(self, ...)
+		end
+		old = hookmetamethod(game, "__namecall", (newcclosure or function(f) return f end)(hook))
+	end)
+	if ok then env.__HE_NET_HOOKED = true end
+	return ok
+end
+
+--------------------------------------------------------------------------------
+-- Steal: target, teleport, remote replay
+--------------------------------------------------------------------------------
+local targetPlayer
+local targetLabel -- assigned when the GUI is built
+
+local function refreshTargetLabel()
+	if not targetLabel then return end
+	if targetPlayer and targetPlayer.Parent then
+		targetLabel.Text = targetPlayer.DisplayName .. " (@" .. targetPlayer.Name .. ")"
+	else
+		targetLabel.Text = "no target"
+	end
+end
+
+local function cycleTarget(dir)
+	local list = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			list[#list + 1] = plr
+		end
+	end
+	table.sort(list, function(a, b) return a.Name < b.Name end)
+	if #list == 0 then
+		targetPlayer = nil
+		refreshTargetLabel()
+		return
+	end
+	local idx = table.find(list, targetPlayer)
+	if not idx then
+		idx = dir > 0 and 0 or #list + 1
+	end
+	idx += dir
+	if idx > #list then
+		idx = 1
+	elseif idx < 1 then
+		idx = #list
+	end
+	targetPlayer = list[idx]
+	refreshTargetLabel()
+end
+
+track(Players.PlayerRemoving:Connect(function(plr)
+	if plr == targetPlayer then
+		targetPlayer = nil
+		refreshTargetLabel()
+	end
+end))
+
+local function teleportTo(cf)
+	local root = getRoot()
+	if not root then return false end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = cf
+	return true
+end
+
+local function teleportToTarget()
+	local tchar = targetPlayer and targetPlayer.Character
+	local troot = tchar and tchar:FindFirstChild("HumanoidRootPart")
+	if not troot then return false end
+	return teleportTo(troot.CFrame * CFrame.new(0, 0, 3))
+end
+
+local function saveHome()
+	local root = getRoot()
+	if not root then return false end
+	Config.HomePos = root.CFrame
+	return true
+end
+
+local function goHome()
+	if not Config.HomePos then return false end
+	return teleportTo(Config.HomePos)
+end
+
+-- Remote log browsing and replay
+local logIndex = 0
+local logLabel -- assigned when the GUI is built
+
+local function refreshLogLabel()
+	if not logLabel then return end
+	local n = #blockState.log
+	local e = blockState.log[logIndex]
+	if e then
+		logLabel.Text = string.format("[%d/%d] x%d %s", logIndex, n, e.count, e.text)
+	elseif n == 0 then
+		logLabel.Text = "Log empty. Turn Log remotes on and do the steal by hand once."
+	else
+		logLabel.Text = "Press < or > to pick an entry (" .. n .. " logged)."
+	end
+end
+
+local function stepLog(dir)
+	local n = #blockState.log
+	if n == 0 then
+		logIndex = 0
+	elseif logIndex == 0 then
+		logIndex = n
+	else
+		logIndex = math.clamp(logIndex + dir, 1, n)
+	end
+	refreshLogLabel()
+end
+
+-- Replaces player-valued arguments (Player, a player's character, a player's name)
+-- with the current target. Top-level arguments only; nested tables are sent as logged.
+local function swapForTarget(v)
+	if v == LocalPlayer then return v end
+	local t = typeof(v)
+	if t == "Instance" then
+		if v:IsA("Player") then
+			return targetPlayer
+		end
+		if v:IsA("Model") then
+			local owner = Players:GetPlayerFromCharacter(v)
+			if owner and owner ~= LocalPlayer then
+				return targetPlayer.Character or v
+			end
+		end
+	elseif t == "string" then
+		local plr = Players:FindFirstChild(v)
+		if plr and plr:IsA("Player") and plr ~= LocalPlayer then
+			return targetPlayer.Name
+		end
+	end
+	return v
+end
+
+local function replayEntry(entry)
+	local remote = entry.remote
+	if not (remote and remote.Parent) then
+		return false, "that remote no longer exists"
+	end
+	local args = table.clone(entry.args)
+	local swapped = 0
+	if Config.StealTargetSwap and targetPlayer then
+		for i = 1, entry.n do
+			local nv = swapForTarget(args[i])
+			if nv ~= args[i] then
+				args[i] = nv
+				swapped += 1
+			end
+		end
+	end
+	local isFunction = remote.ClassName == "RemoteFunction"
+	task.spawn(function()
+		local ok, err = pcall(function()
+			if isFunction then
+				remote:InvokeServer(table.unpack(args, 1, entry.n))
+			else
+				remote:FireServer(table.unpack(args, 1, entry.n))
+			end
+		end)
+		if not ok then
+			setStatus("Replay error: " .. tostring(err))
+		end
+	end)
+	return true, swapped
+end
+
+--------------------------------------------------------------------------------
+-- Defend: proximity alert around the home point (or around you if none is set)
+--------------------------------------------------------------------------------
+local alertLabel -- assigned when the GUI is built
+
+local function updateAlert()
+	if not alertLabel then return end
+	if not Config.AlertEnabled then
+		alertLabel.Text = ""
+		return
+	end
+	local center = Config.HomePos and Config.HomePos.Position
+	if not center then
+		local root = getRoot()
+		center = root and root.Position
+	end
+	if not center then return end
+
+	local nearest, nearestDist, count = nil, math.huge, 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			local proot = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+			if proot then
+				local d = (proot.Position - center).Magnitude
+				if d <= Config.AlertRadius then
+					count += 1
+					if d < nearestDist then
+						nearest, nearestDist = plr, d
+					end
+				end
+			end
+		end
+	end
+	if nearest then
+		alertLabel.TextColor3 = Color3.fromRGB(255, 90, 90)
+		alertLabel.Text = string.format("%d near %s: %s at %d m",
+			count, Config.HomePos and "home" or "you", nearest.Name, math.floor(nearestDist))
+	else
+		alertLabel.TextColor3 = Color3.fromRGB(150, 150, 168)
+		alertLabel.Text = "Clear within " .. Config.AlertRadius .. " m"
+	end
+end
+
+--------------------------------------------------------------------------------
+-- ESP
+--------------------------------------------------------------------------------
+local espFolder = Instance.new("Folder")
+espFolder.Name = "HE_ESP"
+espFolder.Parent = guiParent
+
+local espData = {}
+
+local function espColor(plr)
+	if plr.Team and plr.TeamColor then
+		return plr.TeamColor.Color
+	end
+	return Color3.fromRGB(255, 70, 70)
+end
+
+local function clearESPInstances(d)
+	if d.hl then d.hl:Destroy() d.hl = nil end
+	if d.bb then d.bb:Destroy() d.bb = nil end
+	d.lbl, d.hum, d.hrp = nil, nil, nil
+end
+
+local function attachESP(plr, d, char)
+	clearESPInstances(d)
+	d.char = char
+	task.spawn(function()
+		local hrp = char:WaitForChild("HumanoidRootPart", 10)
+		local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 10)
+		if not (hrp and hum) then return end
+		if espData[plr] ~= d or d.char ~= char then return end
+
+		local color = espColor(plr)
+
+		local hl = Instance.new("Highlight")
+		hl.Adornee = char
+		hl.FillColor = color
+		hl.OutlineColor = Color3.new(1, 1, 1)
+		hl.FillTransparency = Config.ShowFill and 0.65 or 1
+		hl.OutlineTransparency = 0
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.Parent = espFolder
+
+		local bb = Instance.new("BillboardGui")
+		bb.Adornee = hrp
+		bb.AlwaysOnTop = true
+		bb.LightInfluence = 0
+		bb.ResetOnSpawn = false
+		bb.Size = UDim2.fromOffset(200, 56)
+		bb.StudsOffsetWorldSpace = Vector3.new(0, 3.4, 0)
+		bb.Parent = espFolder
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.fromScale(1, 1)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 13
+		lbl.RichText = true
+		lbl.TextColor3 = color
+		lbl.TextStrokeTransparency = 0.4
+		lbl.Text = ""
+		lbl.Parent = bb
+
+		d.hl, d.bb, d.lbl, d.hum, d.hrp = hl, bb, lbl, hum, hrp
+	end)
+end
+
+local function destroyESP(plr)
+	local d = espData[plr]
+	if not d then return end
+	espData[plr] = nil
+	if d.charConn then d.charConn:Disconnect() end
+	clearESPInstances(d)
+end
+
+local function createESP(plr)
+	if plr == LocalPlayer or espData[plr] then return end
+	local d = {}
+	espData[plr] = d
+	d.charConn = plr.CharacterAdded:Connect(function(char)
+		attachESP(plr, d, char)
+	end)
+	if plr.Character then
+		attachESP(plr, d, plr.Character)
+	end
+end
+
+local function setESPEnabled(on)
+	Config.ESPEnabled = on
+	if on then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			createESP(plr)
+		end
+	else
+		for plr in pairs(espData) do
+			destroyESP(plr)
+		end
+	end
+end
+
+local function refreshESPFill()
+	for _, d in pairs(espData) do
+		if d.hl then
+			d.hl.FillTransparency = Config.ShowFill and 0.65 or 1
+		end
+	end
+end
+
+local function updateESPText()
+	local myRoot = getRoot()
+	for plr, d in pairs(espData) do
+		local lbl, hum, hrp = d.lbl, d.hum, d.hrp
+		if lbl and hum and hrp and hrp.Parent then
+			local lines = {}
+			if Config.ShowName then
+				if plr.DisplayName ~= plr.Name then
+					lines[#lines + 1] = plr.DisplayName .. " (@" .. plr.Name .. ")"
+				else
+					lines[#lines + 1] = plr.Name
+				end
+			end
+			if Config.ShowDistance and myRoot then
+				lines[#lines + 1] = string.format("[%d m]", math.floor((hrp.Position - myRoot.Position).Magnitude))
+			end
+			if Config.ShowHealth then
+				local maxHp = hum.MaxHealth
+				local frac = maxHp > 0 and math.clamp(hum.Health / maxHp, 0, 1) or 0
+				lines[#lines + 1] = string.format(
+					'<font color="#%s">%d/%d HP</font>',
+					Color3.fromHSV(frac * 0.33, 0.9, 1):ToHex(),
+					math.ceil(hum.Health),
+					math.ceil(maxHp)
+				)
+			end
+			lbl.Text = table.concat(lines, "\n")
+		end
+	end
+end
+
+track(Players.PlayerAdded:Connect(function(plr)
+	if Config.ESPEnabled then
+		createESP(plr)
+	end
+end))
+track(Players.PlayerRemoving:Connect(destroyESP))
+
+--------------------------------------------------------------------------------
+-- GUI
+--------------------------------------------------------------------------------
+local COLORS = {
+	bg = Color3.fromRGB(22, 22, 30),
+	bar = Color3.fromRGB(38, 38, 52),
+	btn = Color3.fromRGB(48, 48, 64),
+	on = Color3.fromRGB(44, 150, 88),
+	accent = Color3.fromRGB(90, 160, 255),
+	text = Color3.fromRGB(236, 236, 242),
+	sub = Color3.fromRGB(150, 150, 168),
+	danger = Color3.fromRGB(170, 60, 60),
+}
+
+local WINDOW_W, WINDOW_H, BAR_H = 250, 520, 34
+
+local function addCorner(inst, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 6)
+	c.Parent = inst
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "HE_PetMenu"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 999
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = guiParent
+
+local window = Instance.new("Frame")
+window.Name = "Window"
+window.Size = UDim2.fromOffset(WINDOW_W, WINDOW_H)
+window.Position = UDim2.new(1, -(WINDOW_W + 16), 0, 56)
+window.BackgroundColor3 = COLORS.bg
+window.BorderSizePixel = 0
+window.Parent = screenGui
+addCorner(window, 8)
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, BAR_H)
+titleBar.BackgroundColor3 = COLORS.bar
+titleBar.BorderSizePixel = 0
+titleBar.Parent = window
+addCorner(titleBar, 8)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.BackgroundTransparency = 1
+titleLabel.Position = UDim2.fromOffset(12, 0)
+titleLabel.Size = UDim2.new(1, -56, 1, 0)
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 14
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextColor3 = COLORS.text
+titleLabel.Text = "Defend & Steal Pets"
+titleLabel.Parent = titleBar
+
+local minimizeButton = Instance.new("TextButton")
+minimizeButton.Size = UDim2.fromOffset(34, BAR_H - 6)
+minimizeButton.Position = UDim2.new(1, -40, 0, 3)
+minimizeButton.BackgroundColor3 = COLORS.btn
+minimizeButton.Font = Enum.Font.GothamBold
+minimizeButton.TextSize = 18
+minimizeButton.TextColor3 = COLORS.text
+minimizeButton.Text = "-"
+minimizeButton.Parent = titleBar
+addCorner(minimizeButton, 6)
+
+local body = Instance.new("ScrollingFrame")
+body.Position = UDim2.fromOffset(0, BAR_H + 4)
+body.Size = UDim2.new(1, 0, 1, -(BAR_H + 4))
+body.BackgroundTransparency = 1
+body.BorderSizePixel = 0
+body.ScrollBarThickness = 4
+body.CanvasSize = UDim2.new()
+body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+body.ScrollingDirection = Enum.ScrollingDirection.Y
+body.Parent = window
+
+local padding = Instance.new("UIPadding")
+padding.PaddingLeft = UDim.new(0, 8)
+padding.PaddingRight = UDim.new(0, 10)
+padding.PaddingTop = UDim.new(0, 2)
+padding.PaddingBottom = UDim.new(0, 8)
+padding.Parent = body
+
+local list = Instance.new("UIListLayout")
+list.Padding = UDim.new(0, 6)
+list.SortOrder = Enum.SortOrder.LayoutOrder
+list.Parent = body
+
+local layoutCounter = 0
+local function nextOrder()
+	layoutCounter += 1
+	return layoutCounter
+end
+
+local function makeHeader(text)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Size = UDim2.new(1, 0, 0, 18)
+	l.Font = Enum.Font.GothamBold
+	l.TextSize = 12
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextColor3 = COLORS.accent
+	l.Text = string.upper(text)
+	l.LayoutOrder = nextOrder()
+	l.Parent = body
+	return l
+end
+
+local function makeRow()
+	local r = Instance.new("Frame")
+	r.BackgroundTransparency = 1
+	r.Size = UDim2.new(1, 0, 0, 32)
+	r.LayoutOrder = nextOrder()
+	r.Parent = body
+	return r
+end
+
+local function makeButton(parent, text, size, position)
+	local b = Instance.new("TextButton")
+	b.Size = size or UDim2.new(1, 0, 0, 32)
+	b.Position = position or UDim2.new()
+	b.BackgroundColor3 = COLORS.btn
+	b.Font = Enum.Font.GothamMedium
+	b.TextSize = 14
+	b.TextColor3 = COLORS.text
+	b.Text = text
+	b.AutoButtonColor = true
+	b.Parent = parent
+	if parent == body then
+		b.LayoutOrder = nextOrder()
+	end
+	addCorner(b, 6)
+	return b
+end
+
+local function makeToggle(parent, label, getValue, setValue, size, position)
+	local btn = makeButton(parent, label, size, position)
+	local function refresh()
+		local v = getValue()
+		btn.Text = label .. ": " .. (v and "ON" or "OFF")
+		btn.BackgroundColor3 = v and COLORS.on or COLORS.btn
+	end
+	btn.Activated:Connect(function()
+		local ok, err = pcall(setValue, not getValue())
+		if not ok then
+			setStatus("Error: " .. tostring(err))
+		end
+		refresh()
+	end)
+	refresh()
+	return btn, refresh
+end
+
+local function makeTextBox(parent, placeholder, size, position)
+	local t = Instance.new("TextBox")
+	t.Size = size
+	t.Position = position
+	t.BackgroundColor3 = COLORS.bar
+	t.Font = Enum.Font.GothamMedium
+	t.TextSize = 14
+	t.TextColor3 = COLORS.text
+	t.PlaceholderColor3 = COLORS.sub
+	t.PlaceholderText = placeholder
+	t.ClearTextOnFocus = false
+	t.Text = ""
+	t.Parent = parent
+	addCorner(t, 6)
+	return t
+end
+
+-- Status line (top, so messages from every section stay visible)
+statusLabel = Instance.new("TextLabel")
+statusLabel.BackgroundTransparency = 1
+statusLabel.Size = UDim2.new(1, 0, 0, 44)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 11
+statusLabel.TextWrapped = true
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+statusLabel.TextColor3 = COLORS.sub
+statusLabel.Text = "Ready. Steal: pick a target, log the steal remote once, replay it."
+statusLabel.LayoutOrder = nextOrder()
+statusLabel.Parent = body
+
+-- Steal section
+makeHeader("Steal")
+
+local targetRow = makeRow()
+local targetPrev = makeButton(targetRow, "<", UDim2.fromOffset(40, 32), UDim2.new())
+local targetNext = makeButton(targetRow, ">", UDim2.fromOffset(40, 32), UDim2.new(1, -40, 0, 0))
+targetLabel = Instance.new("TextLabel")
+targetLabel.Size = UDim2.new(1, -92, 1, 0)
+targetLabel.Position = UDim2.fromOffset(46, 0)
+targetLabel.BackgroundColor3 = COLORS.bar
+targetLabel.Font = Enum.Font.GothamMedium
+targetLabel.TextSize = 12
+targetLabel.TextColor3 = COLORS.text
+targetLabel.TextTruncate = Enum.TextTruncate.AtEnd
+targetLabel.Parent = targetRow
+addCorner(targetLabel, 6)
+refreshTargetLabel()
+targetPrev.Activated:Connect(function() cycleTarget(-1) end)
+targetNext.Activated:Connect(function() cycleTarget(1) end)
+
+local tpRow = makeRow()
+local tpTargetButton = makeButton(tpRow, "TP to target", UDim2.new(0.5, -3, 1, 0), UDim2.new())
+local tpHomeButton = makeButton(tpRow, "Go home", UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+tpTargetButton.Activated:Connect(function()
+	if not targetPlayer then
+		setStatus("Pick a target first with < >.")
+	elseif teleportToTarget() then
+		setStatus("Teleported to " .. targetPlayer.Name)
+	else
+		setStatus("Target has no character right now.")
+	end
+end)
+tpHomeButton.Activated:Connect(function()
+	if goHome() then
+		setStatus("Back at the home point.")
+	else
+		setStatus("Set a home point first (Defend section).")
+	end
+end)
+
+makeToggle(body, "Log remotes", function() return blockState.logging end, function(v)
+	if v then
+		if not installBlockHook() then
+			setStatus("This executor lacks hookmetamethod/getnamecallmethod/checkcaller, remote logging is unavailable.")
+			return
+		end
+		setStatus("Logging. Do the steal by hand once, then pick the entry with < > and Replay.")
+	end
+	blockState.logging = v
+end)
+
+local logRow = makeRow()
+local logPrev = makeButton(logRow, "<", UDim2.fromOffset(40, 32), UDim2.new())
+local logNext = makeButton(logRow, ">", UDim2.fromOffset(40, 32), UDim2.fromOffset(46, 0))
+local replayButton = makeButton(logRow, "Replay", UDim2.new(1, -92, 1, 0), UDim2.fromOffset(92, 0))
+logPrev.Activated:Connect(function() stepLog(-1) end)
+logNext.Activated:Connect(function() stepLog(1) end)
+replayButton.Activated:Connect(function()
+	local e = blockState.log[logIndex]
+	if not e then
+		setStatus("Pick a logged entry first.")
+		return
+	end
+	local ok, info = replayEntry(e)
+	if not ok then
+		setStatus("Replay failed: " .. tostring(info))
+	elseif info > 0 then
+		setStatus("Replayed " .. e.name .. " with " .. info .. " argument(s) swapped to the target.")
+	else
+		setStatus("Replayed " .. e.name .. " exactly as logged.")
+	end
+end)
+
+local logActionRow = makeRow()
+local copyButton = makeButton(logActionRow, "Copy entry", UDim2.new(0.5, -3, 1, 0), UDim2.new())
+local clearLogButton = makeButton(logActionRow, "Clear log", UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+copyButton.Activated:Connect(function()
+	local e = blockState.log[logIndex]
+	if not e then
+		setStatus("Pick a logged entry first.")
+	elseif type(setclipboard) ~= "function" then
+		setStatus("This executor has no setclipboard.")
+	else
+		setclipboard(e.text)
+		setStatus("Copied: " .. e.text)
+	end
+end)
+clearLogButton.Activated:Connect(function()
+	table.clear(blockState.log)
+	logIndex = 0
+	refreshLogLabel()
+end)
+
+makeToggle(body, "Swap to target", function() return Config.StealTargetSwap end, function(v)
+	Config.StealTargetSwap = v
+end)
+
+logLabel = Instance.new("TextLabel")
+logLabel.BackgroundTransparency = 1
+logLabel.Size = UDim2.new(1, 0, 0, 44)
+logLabel.Font = Enum.Font.Gotham
+logLabel.TextSize = 11
+logLabel.TextWrapped = true
+logLabel.TextXAlignment = Enum.TextXAlignment.Left
+logLabel.TextYAlignment = Enum.TextYAlignment.Top
+logLabel.TextColor3 = COLORS.sub
+logLabel.LayoutOrder = nextOrder()
+logLabel.Parent = body
+refreshLogLabel()
+
+-- Defend section
+makeHeader("Defend")
+
+local homeRow = makeRow()
+local setHomeButton = makeButton(homeRow, "Set home", UDim2.new(0.5, -3, 1, 0), UDim2.new())
+local goHomeButton = makeButton(homeRow, "Go home", UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+setHomeButton.Activated:Connect(function()
+	if saveHome() then
+		setStatus("Home point saved at your position.")
+	else
+		setStatus("No character yet.")
+	end
+end)
+goHomeButton.Activated:Connect(function()
+	if goHome() then
+		setStatus("Back at the home point.")
+	else
+		setStatus("Set a home point first.")
+	end
+end)
+
+makeToggle(body, "Proximity alert", function() return Config.AlertEnabled end, function(v)
+	Config.AlertEnabled = v
+	updateAlert()
+end)
+
+local alertRow = makeRow()
+local alertBox = makeTextBox(alertRow, "alert radius (studs)", UDim2.new(1, 0, 1, 0), UDim2.new())
+alertBox.Text = tostring(Config.AlertRadius)
+alertBox.FocusLost:Connect(function()
+	local n = tonumber(alertBox.Text)
+	if n then
+		Config.AlertRadius = math.clamp(n, 5, 1000)
+	end
+	alertBox.Text = tostring(Config.AlertRadius)
+end)
+
+alertLabel = Instance.new("TextLabel")
+alertLabel.BackgroundTransparency = 1
+alertLabel.Size = UDim2.new(1, 0, 0, 16)
+alertLabel.Font = Enum.Font.GothamBold
+alertLabel.TextSize = 11
+alertLabel.TextXAlignment = Enum.TextXAlignment.Left
+alertLabel.TextColor3 = COLORS.sub
+alertLabel.Text = ""
+alertLabel.LayoutOrder = nextOrder()
+alertLabel.Parent = body
+
+-- Speed section
+makeHeader("Speed")
+
+makeToggle(body, "Speed lock", function() return Config.SpeedEnabled end, function(v)
+	Config.SpeedEnabled = v
+	if not v then
+		restoreSpeed()
+	end
+end)
+
+local speedRow = makeRow()
+local speedBox = makeTextBox(speedRow, "WalkSpeed", UDim2.new(1, 0, 1, 0), UDim2.new())
+speedBox.Text = tostring(Config.Speed)
+speedBox.FocusLost:Connect(function()
+	local n = tonumber(speedBox.Text)
+	if n then
+		Config.Speed = math.clamp(n, 0, 500)
+	end
+	speedBox.Text = tostring(Config.Speed)
+end)
+
+-- Noclip section
+makeHeader("Noclip")
+
+makeToggle(body, "Noclip", function() return Config.NoclipEnabled end, function(v)
+	Config.NoclipEnabled = v
+	if v then
+		if Config.FloorEnabled then
+			setStatus("Noclip passes through the floor too. Turn Noclip off to stand on the river again.")
+		end
+	else
+		restoreNoclip()
+	end
+end)
+
+-- Floor section
+makeHeader("River floor")
+
+makeToggle(body, "Floor", function() return Config.FloorEnabled end, setFloorEnabled)
+
+local yRow = makeRow()
+local yMinus = makeButton(yRow, "-", UDim2.fromOffset(40, 32), UDim2.new())
+local yPlus = makeButton(yRow, "+", UDim2.fromOffset(40, 32), UDim2.new(1, -40, 0, 0))
+floorYBox = makeTextBox(yRow, "floor Y", UDim2.new(1, -92, 1, 0), UDim2.fromOffset(46, 0))
+
+floorYBox.FocusLost:Connect(function()
+	local n = tonumber(floorYBox.Text)
+	if n then
+		setFloorY(n)
+	else
+		setFloorY(Config.FloorY)
+	end
+end)
+yMinus.Activated:Connect(function()
+	if Config.FloorY then
+		setFloorY(Config.FloorY - Config.FloorStep)
+	end
+end)
+yPlus.Activated:Connect(function()
+	if Config.FloorY then
+		setFloorY(Config.FloorY + Config.FloorStep)
+	end
+end)
+
+local detectRow = makeRow()
+local detectButton = makeButton(detectRow, "Detect water", UDim2.new(0.5, -3, 1, 0), UDim2.new())
+local feetButton = makeButton(detectRow, "My feet", UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+
+detectButton.Activated:Connect(function()
+	local y, how = detectWaterY()
+	if y then
+		setFloorY(y)
+		setStatus(string.format("Water found (%s) at Y=%.2f", how, y))
+	else
+		setStatus("No water found near you (" .. how .. "). Stand at the river edge, or use My feet and adjust Y.")
+	end
+end)
+feetButton.Activated:Connect(function()
+	local y = getFeetY()
+	if y then
+		setFloorY(y)
+		setStatus(string.format("Floor height set to your feet: Y=%.2f", y))
+	else
+		setStatus("No character yet.")
+	end
+end)
+
+
+-- Up / Down section
+makeHeader("Up / Down")
+
+makeToggle(body, "Up/Down (hover)", function() return Config.VerticalEnabled end, function(v)
+	Config.VerticalEnabled = v
+	if not v then
+		clearVert()
+	end
+end)
+
+local function bindHold(button, flag)
+	button.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			vert[flag] = true
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					vert[flag] = false
+				end
+			end)
+		end
+	end)
+end
+
+local vertRow = makeRow()
+local upButton = makeButton(vertRow, "Up", UDim2.new(0.5, -3, 1, 0), UDim2.new())
+local downButton = makeButton(vertRow, "Down", UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+bindHold(upButton, "touchUp")
+bindHold(downButton, "touchDown")
+
+local vertSpeedRow = makeRow()
+local vertSpeedBox = makeTextBox(vertSpeedRow, "Up/Down speed", UDim2.new(1, 0, 1, 0), UDim2.new())
+vertSpeedBox.Text = tostring(Config.VerticalSpeed)
+vertSpeedBox.FocusLost:Connect(function()
+	local n = tonumber(vertSpeedBox.Text)
+	if n then
+		Config.VerticalSpeed = math.clamp(n, 0, 300)
+	end
+	vertSpeedBox.Text = tostring(Config.VerticalSpeed)
+end)
+
+-- God mode section
+makeHeader("God mode")
+
+makeToggle(body, "God mode", function() return Config.GodEnabled end, function(v)
+	Config.GodEnabled = v
+	if v then
+		applyGod()
+		setStatus("God mode on (local health lock). If you still die in water, the damage is server-side: use Floor or Block remote.")
+	else
+		restoreGod()
+	end
+end)
+
+local blockRow = makeRow()
+local blockBox = makeTextBox(blockRow, "remote name contains", UDim2.new(1, 0, 1, 0), UDim2.new())
+blockBox.FocusLost:Connect(function()
+	blockState.pattern = string.lower(string.match(blockBox.Text, "^%s*(.-)%s*$"))
+end)
+
+makeToggle(body, "Block remote", function() return blockState.enabled end, function(v)
+	if v then
+		blockState.pattern = string.lower(string.match(blockBox.Text, "^%s*(.-)%s*$"))
+		if blockState.pattern == "" then
+			setStatus("Type part of the damage remote's name first.")
+			return
+		end
+		if not installBlockHook() then
+			setStatus("This executor lacks hookmetamethod/getnamecallmethod/checkcaller, remote blocking is unavailable.")
+			return
+		end
+	end
+	blockState.enabled = v
+end)
+
+local blockInfo = Instance.new("TextLabel")
+blockInfo.BackgroundTransparency = 1
+blockInfo.Size = UDim2.new(1, 0, 0, 16)
+blockInfo.Font = Enum.Font.Gotham
+blockInfo.TextSize = 11
+blockInfo.TextXAlignment = Enum.TextXAlignment.Left
+blockInfo.TextColor3 = COLORS.sub
+blockInfo.Text = "Blocked calls: 0"
+blockInfo.LayoutOrder = nextOrder()
+blockInfo.Parent = body
+
+-- ESP section
+makeHeader("Player ESP")
+
+makeToggle(body, "ESP", function() return Config.ESPEnabled end, setESPEnabled)
+
+local espRow1 = makeRow()
+makeToggle(espRow1, "Name", function() return Config.ShowName end, function(v) Config.ShowName = v end,
+	UDim2.new(0.5, -3, 1, 0), UDim2.new())
+makeToggle(espRow1, "Dist", function() return Config.ShowDistance end, function(v) Config.ShowDistance = v end,
+	UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+
+local espRow2 = makeRow()
+makeToggle(espRow2, "HP", function() return Config.ShowHealth end, function(v) Config.ShowHealth = v end,
+	UDim2.new(0.5, -3, 1, 0), UDim2.new())
+makeToggle(espRow2, "Fill", function() return Config.ShowFill end, function(v)
+	Config.ShowFill = v
+	refreshESPFill()
+end, UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0))
+
+-- Unload
+local unloadButton = makeButton(body, "Unload", nil, nil)
+unloadButton.BackgroundColor3 = COLORS.danger
+
+-- Drag (mouse and touch)
+local dragging, dragStart, startPos = false, nil, nil
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = window.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+track(UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		window.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end))
+
+-- Minimize
+local minimized = false
+minimizeButton.Activated:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	window.Size = minimized and UDim2.fromOffset(WINDOW_W, BAR_H) or UDim2.fromOffset(WINDOW_W, WINDOW_H)
+	minimizeButton.Text = minimized and "+" or "-"
+end)
+
+-- PC: RightShift hides or shows the whole menu
+track(UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == Enum.KeyCode.RightShift then
+		screenGui.Enabled = not screenGui.Enabled
+	end
+end))
+
+--------------------------------------------------------------------------------
+-- Main loop and unload
+--------------------------------------------------------------------------------
+-- Stepped runs before physics each frame, so collisions are off and velocity is
+-- set before the physics step resolves them
+track(RunService.Stepped:Connect(applyNoclip))
+track(RunService.Stepped:Connect(applyVertical))
+
+local textAccumulator = 0
+track(RunService.Heartbeat:Connect(function(dt)
+	applySpeed()
+	applyGod()
+	updateFloor()
+
+	textAccumulator += dt
+	if textAccumulator >= 0.1 then
+		textAccumulator = 0
+		if Config.ESPEnabled then
+			updateESPText()
+		end
+		blockInfo.Text = "Blocked calls: " .. blockState.dropped
+		updateAlert()
+		refreshLogLabel()
+	end
+end))
+
+local function Unload()
+	if unloaded then return end
+	unloaded = true
+
+	Config.SpeedEnabled = false
+	Config.NoclipEnabled = false
+	Config.FloorEnabled = false
+	Config.ESPEnabled = false
+	Config.GodEnabled = false
+	Config.VerticalEnabled = false
+	Config.AlertEnabled = false
+	blockState.enabled = false
+	blockState.logging = false
+
+	clearVert()
+	restoreSpeed()
+	restoreNoclip()
+	restoreGod()
+	destroyFloor()
+	for plr in pairs(espData) do
+		destroyESP(plr)
+	end
+
+	for _, conn in ipairs(connections) do
+		conn:Disconnect()
+	end
+	table.clear(connections)
+
+	if espFolder then espFolder:Destroy() end
+	if screenGui then screenGui:Destroy() end
+
+	if env.__HE_MENU and env.__HE_MENU.Unload == Unload then
+		env.__HE_MENU = nil
+	end
+end
+
+unloadButton.Activated:Connect(Unload)
+env.__HE_MENU = { Unload = Unload }
